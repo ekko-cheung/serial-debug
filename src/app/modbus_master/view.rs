@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use gpui::{ClickEvent, Context, Div, Window, div, prelude::*, px, rgb, uniform_list};
 
-use crate::modbus::{ByteOrder, Decode, Fc};
+use crate::modbus::{ByteOrder, Decode, Fc, Transport};
 
 use super::super::ui::{BORDER, Dropdown, GREEN, MUTED, ORANGE, PANEL, RED};
 use super::{ExchangeState, SerialApp};
@@ -132,7 +132,8 @@ impl SerialApp {
     pub(in crate::app) fn modbus_panel(&self, cx: &Context<Self>) -> Div {
         let fc = self.modbus.fc;
         let err = self.modbus.build_request(cx).err();
-        let connected = self.conn.is_some();
+        let connected = self.modbus_connected();
+        let tcp = self.modbus.transport == Transport::Tcp;
 
         let fc_idx = Fc::ALL.iter().position(|f| *f == fc).unwrap_or(2);
 
@@ -142,7 +143,7 @@ impl SerialApp {
             .items_end()
             .gap_2()
             .child(Self::field(
-                "从站",
+                if tcp { "单元 ID" } else { "从站" },
                 div().w(px(64.)).child(self.modbus.slave.clone()),
             ))
             .child(Self::field(
@@ -280,16 +281,14 @@ impl SerialApp {
         };
 
         let hint = match fc {
-            Fc::ReadCoils | Fc::ReadDiscreteInputs => {
-                "数量 1..=2000；Modbus RTU 通常使用 8N1 或 8E1（在左侧设置）"
-            }
+            Fc::ReadCoils | Fc::ReadDiscreteInputs => "数量 1..=2000",
             Fc::ReadHoldingRegisters | Fc::ReadInputRegisters => {
                 "数量 1..=125；32 位解码按每两个寄存器组合"
             }
-            Fc::WriteSingleCoil => "ON = 0xFF00，OFF = 0x0000；从站地址 0 表示广播",
-            Fc::WriteSingleRegister => "值范围 0..=65535；从站地址 0 表示广播",
-            Fc::WriteMultipleCoils => "数量由 0/1 序列长度决定，最多 1968 个；CRC 自动计算",
-            Fc::WriteMultipleRegisters => "数量由值列表长度决定，最多 123 个；CRC 自动计算",
+            Fc::WriteSingleCoil => "ON = 0xFF00，OFF = 0x0000",
+            Fc::WriteSingleRegister => "值范围 0..=65535",
+            Fc::WriteMultipleCoils => "数量由 0/1 序列长度决定，最多 1968 个",
+            Fc::WriteMultipleRegisters => "数量由值列表长度决定，最多 123 个",
         };
 
         div()
@@ -310,12 +309,24 @@ impl SerialApp {
                     .items_center()
                     .gap_3()
                     .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(hint))
+                    .when(!tcp && !fc.is_read(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child("从站地址 0 表示广播"),
+                        )
+                    })
                     .when(!connected, |d| {
                         d.child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(ORANGE))
-                                .child("串口未打开"),
+                                .child(if tcp {
+                                    "TCP 未连接"
+                                } else {
+                                    "串口未打开"
+                                }),
                         )
                     })
                     .when_some(err, |d, e| {

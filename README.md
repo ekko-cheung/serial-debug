@@ -17,10 +17,8 @@
 - **Receive framing** — bytes arriving close together are merged into a single log entry (a short idle gap ends a frame).
 - **Terminal mode** — switch to an interactive terminal: keystrokes (including arrows, Ctrl+key, Ctrl+Shift+V paste) go straight to the port, and received text is rendered with ``/`
 `/backspace handling and ANSI escape sequences filtered. Optional local echo.
-- **Modbus RTU master** — a third mode with the eight common function codes (01, 02, 03, 04, 05, 06, 0F, 10), automatic CRC-16 and broadcast support. Requests can be sent once or polled at a configurable interval; register values can optionally be decoded as u16/i16/u32/i32/f32 with ABCD/CDAB/BADC/DCBA byte/word order. Parsed responses are shown in a dedicated table while the raw TX/RX frames are written to the HEX log.
+- **Modbus RTU and TCP client** — a third mode with the eight common function codes (01, 02, 03, 04, 05, 06, 0F, 10), automatic CRC-16 and broadcast support for RTU, and MBAP framing and transaction matching for TCP. Requests can be sent once or polled at a configurable interval; register values can optionally be decoded as u16/i16/u32/i32/f32 with ABCD/CDAB/BADC/DCBA byte/word order. Parsed responses are shown in a dedicated table while the raw TX/RX frames are written to the HEX log.
 - **Convenience** — auto-scroll, clear, copy the whole log to the clipboard, TX/RX byte counters, and persisted settings.
-
-Only serial port connections are supported for now: plain serial plus Modbus RTU over serial. There is no Modbus TCP or other network transport.
 
 ## Download
 
@@ -36,17 +34,19 @@ Prebuilt binaries for Windows, Linux and macOS (Intel and Apple silicon) are bui
 
 To add a custom suffix, click **Add suffix**, enter a name and its content in escape syntax, and confirm.
 
-### Modbus RTU
+### Modbus
 
-1. Switch the mode selector to **Modbus** and configure the serial port as usual (most Modbus RTU devices use 8N1 or 8E1 with 9600, 19200 or 115200 baud).
-2. Pick the slave address (0 is broadcast for write requests) and a function code, then fill in the start address plus the quantity — or, for the write-multiple functions, the values:
+1. Switch the mode selector to **Modbus** and select a transport in the left sidebar.
+   - **RTU**: configure and open the serial port. RTU write requests to slave address 0 are broadcast.
+   - **TCP**: enter the server hostname or IP address and port (default 502), then click **Connect TCP**. Set the Unit ID to the value required by your device or gateway. TCP waits for a response even when the Unit ID is 0.
+2. Choose a function code, then fill in the start address plus the quantity — or, for the write-multiple functions, the values:
    - coils for 0F: a `0`/`1` sequence such as `1 0 1 1`;
    - registers for 10: decimal or `0x` values such as `0 100 0x1F`.
-3. Click **Send**. The parsed result (values, exception code or error message) is added to the results table, while the complete request and response frames are appended to the log in HEX. The CRC is calculated and checked automatically.
+3. Click **Send**. The parsed result (values, exception code or error message) is added to the results table, while the complete request and response frames are appended to the log in HEX. RTU frames include an automatically calculated and checked CRC. TCP frames include the MBAP header.
 4. Toggle **Poll** and set an interval in milliseconds to repeat the request; toggle it again to stop. Responses time out after one second.
 5. For 03/04 reads, choose a decoding format. The 32-bit formats combine two registers and let you select the byte/word order (ABCD, CDAB, BADC or DCBA).
 
-Settings for the Modbus form (including the last request and its decoding options) are persisted with the rest of the configuration.
+Settings for the Modbus form (including the selected transport, TCP host and port, the last request and its decoding options) are persisted with the rest of the configuration.
 
 Settings are stored in `%APPDATA%\serial-debug\config.json` on Windows (the `APPDATA` environment variable is used; if it is not set, settings are not persisted).
 

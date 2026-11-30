@@ -162,6 +162,9 @@ impl SerialApp {
         }
         if self.mode == Mode::Modbus {
             self.stop_modbus("已切换到其他模式");
+            if self.close_modbus_tcp() {
+                self.set_status("TCP 连接已关闭", false);
+            }
         }
         self.mode = mode;
         self.open_dropdown = None;

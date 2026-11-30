@@ -27,38 +27,41 @@ impl SerialApp {
     }
 
     pub(super) fn drain(&mut self, cx: &mut Context<Self>) {
+        let using_tcp = self.using_modbus_tcp();
+        let mut changed = self.drain_modbus_tcp();
         let mut msgs = vec![];
         if let Some(conn) = &self.conn {
             while let Ok(m) = conn.rx.try_recv() {
                 msgs.push(m);
             }
         }
-        let had_msgs = !msgs.is_empty();
-        let mut changed = false;
         for m in msgs {
             match m {
-                RxMsg::Data(d) => {
+                RxMsg::Data(d) if !using_tcp => {
                     changed = true;
                     self.rx_bytes += d.len() as u64;
                     if self.mode == Mode::Modbus {
-                        changed |= self.handle_modbus_rx(&d);
+                        self.handle_modbus_rx(&d);
                     } else {
                         self.terminal.feed(&d);
                         self.push_entry(Dir::Rx, d);
                     }
                 }
+                RxMsg::Data(d) => self.terminal.feed(&d),
                 RxMsg::Error(e) => {
-                    changed = true;
                     self.conn = None;
-                    self.set_status(format!("{e}, 串口已关闭"), true);
-                    self.stop_modbus("串口已关闭");
+                    if !using_tcp {
+                        changed = true;
+                        self.set_status(format!("{e}, 串口已关闭"), true);
+                        self.stop_modbus("串口已关闭");
+                    }
                 }
             }
         }
         if self.mode == Mode::Modbus {
             changed |= self.modbus_tick(cx);
         }
-        if had_msgs || changed {
+        if changed {
             cx.notify();
         }
     }
@@ -99,6 +102,78 @@ impl SerialApp {
     }
 
     pub(super) fn config_panel(&self, cx: &Context<Self>) -> Div {
+        let using_tcp = self.using_modbus_tcp();
+        let connected = if using_tcp {
+            self.modbus_connected()
+        } else {
+            self.conn.is_some()
+        };
+        div()
+            .w(px(260.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .bg(rgb(PANEL))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .child(self.connection_header(connected, self.modbus_tcp_connecting()))
+            .when(self.mode == Mode::Modbus, |d| {
+                d.child(self.modbus_transport_buttons(cx))
+            })
+            .child(if using_tcp {
+                self.modbus_tcp_panel(cx)
+            } else {
+                self.serial_config_panel(cx)
+            })
+    }
+
+    fn connection_header(&self, connected: bool, connecting: bool) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(4.)).h(px(18.)).rounded_full().bg(rgb(ORANGE)))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("串口调试助手"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_full()
+                    .text_size(px(11.))
+                    .bg(rgb(if connected { GREEN_BG } else { CTRL }))
+                    .text_color(rgb(if connected { GREEN } else { MUTED }))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(if connected {
+                        GREEN
+                    } else {
+                        0x6b7280
+                    })))
+                    .child(if connected {
+                        "已连接"
+                    } else if connecting {
+                        "连接中"
+                    } else {
+                        "未连接"
+                    }),
+            )
+    }
+
+    fn serial_config_panel(&self, cx: &Context<Self>) -> Div {
         let connected = self.conn.is_some();
         let s = &self.settings;
 
@@ -133,42 +208,6 @@ impl SerialApp {
             .position(|p| *p == s.parity)
             .unwrap_or(0);
         let flow_idx = FlowOpt::ALL.iter().position(|p| *p == s.flow).unwrap_or(0);
-
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(4.)).h(px(18.)).rounded_full().bg(rgb(ORANGE)))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("串口调试助手"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_full()
-                    .text_size(px(11.))
-                    .bg(rgb(if connected { GREEN_BG } else { CTRL }))
-                    .text_color(rgb(if connected { GREEN } else { MUTED }))
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(if connected {
-                        GREEN
-                    } else {
-                        0x6b7280
-                    })))
-                    .child(if connected { "已连接" } else { "未连接" }),
-            );
 
         let dtr_on_open = div()
             .id("dtr-on-open")
@@ -218,16 +257,9 @@ impl SerialApp {
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_conn(cx)));
 
         div()
-            .w(px(260.))
-            .flex_none()
             .flex()
             .flex_col()
             .gap_3()
-            .p_3()
-            .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .child(header)
             .child(Self::card(
                 "连接",
                 div()

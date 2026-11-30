@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::modbus::{ByteOrder, Decode};
+use crate::modbus::{ByteOrder, Decode, Transport};
 use crate::model::DataMode;
 use crate::serial::config::PortSettings;
 
@@ -35,6 +35,9 @@ pub fn builtin_suffixes() -> Vec<Suffix> {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 pub struct ModbusConfig {
+    pub transport: Transport,
+    pub tcp_host: String,
+    pub tcp_port: String,
     pub slave: String,
     pub fc: u8,
     pub start: String,
@@ -50,6 +53,9 @@ pub struct ModbusConfig {
 impl Default for ModbusConfig {
     fn default() -> Self {
         Self {
+            transport: Transport::Rtu,
+            tcp_host: "127.0.0.1".into(),
+            tcp_port: "502".into(),
             slave: "1".into(),
             fc: 3,
             start: "0".into(),
@@ -178,6 +184,9 @@ mod tests {
     #[test]
     fn modbus_config_round_trip() {
         let mut cfg = AppConfig::default();
+        cfg.modbus.transport = Transport::Tcp;
+        cfg.modbus.tcp_host = "plc.local".into();
+        cfg.modbus.tcp_port = "1502".into();
         cfg.modbus.decode = Decode::F32;
         cfg.modbus.byte_order = ByteOrder::Cdab;
         cfg.modbus.fc = 0x10;

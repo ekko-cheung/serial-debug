@@ -1,3 +1,4 @@
+mod tcp;
 mod view;
 
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use gpui::{
     UniformListScrollHandle,
 };
 
-use crate::modbus::{self, ByteOrder, Decode, Fc, Request, RequestData};
+use crate::modbus::{self, ByteOrder, Decode, Fc, Progress, Request, RequestData, Transport};
 use crate::model::{DataMode, Dir, export_text};
 use crate::storage::ModbusConfig;
 use crate::text_input::{Submitted, TextInput};
@@ -38,11 +39,17 @@ struct Exchange {
 
 struct Pending {
     request: Request,
+    transaction_id: Option<u16>,
     sent_at: Instant,
     exchange_idx: Option<usize>,
 }
 
 pub(super) struct ModbusMaster {
+    transport: Transport,
+    tcp_host: Entity<TextInput>,
+    tcp_port: Entity<TextInput>,
+    tcp_conn: Option<modbus::tcp::Connection>,
+    next_transaction_id: u16,
     fc: Fc,
     slave: Entity<TextInput>,
     start: Entity<TextInput>,
@@ -74,6 +81,11 @@ impl ModbusMaster {
         };
 
         Self {
+            transport: cfg.transport,
+            tcp_host: input("127.0.0.1", &cfg.tcp_host),
+            tcp_port: input("502", &cfg.tcp_port),
+            tcp_conn: None,
+            next_transaction_id: 0,
             fc: Fc::from_code(cfg.fc).unwrap_or(Fc::ReadHoldingRegisters),
             slave: input("1", &cfg.slave),
             start: input("0", &cfg.start),
@@ -106,6 +118,9 @@ impl ModbusMaster {
 
     pub(super) fn config(&self, cx: &App) -> ModbusConfig {
         ModbusConfig {
+            transport: self.transport,
+            tcp_host: self.tcp_host.read(cx).text().to_string(),
+            tcp_port: self.tcp_port.read(cx).text().to_string(),
             slave: self.slave.read(cx).text().to_string(),
             fc: self.fc.code(),
             start: self.start.read(cx).text().to_string(),
@@ -131,11 +146,13 @@ impl ModbusMaster {
     }
 
     fn build_request(&self, cx: &App) -> Result<Request, String> {
+        let label = match self.transport {
+            Transport::Rtu => "从站地址",
+            Transport::Tcp => "单元 ID",
+        };
         let slave = modbus::parse_number(self.slave.read(cx).text())
-            .map_err(|e| format!("从站地址: {e}"))?;
-        if slave > 247 {
-            return Err("从站地址必须在 0..=247（0 为广播）".into());
-        }
+            .map_err(|e| format!("{label}: {e}"))?;
+        let slave = u8::try_from(slave).map_err(|_| format!("{label}必须在 0..=255"))?;
         let start = parse_u16_field(self.start.read(cx).text(), "起始地址")?;
         let fc = self.fc;
         let req = match fc {
@@ -145,7 +162,7 @@ impl ModbusMaster {
             | Fc::ReadInputRegisters => {
                 let quantity = parse_u16_field(self.qty.read(cx).text(), "数量")?;
                 Request {
-                    slave: slave as u8,
+                    slave,
                     fc,
                     address: start,
                     quantity,
@@ -153,14 +170,14 @@ impl ModbusMaster {
                 }
             }
             Fc::WriteSingleCoil => Request {
-                slave: slave as u8,
+                slave,
                 fc,
                 address: start,
                 quantity: 1,
                 data: RequestData::SingleCoil(self.coil_on),
             },
             Fc::WriteSingleRegister => Request {
-                slave: slave as u8,
+                slave,
                 fc,
                 address: start,
                 quantity: 1,
@@ -176,7 +193,7 @@ impl ModbusMaster {
                     return Err("线圈数量过多".into());
                 }
                 Request {
-                    slave: slave as u8,
+                    slave,
                     fc,
                     address: start,
                     quantity: values.len() as u16,
@@ -190,7 +207,7 @@ impl ModbusMaster {
                     return Err("寄存器数量过多".into());
                 }
                 Request {
-                    slave: slave as u8,
+                    slave,
                     fc,
                     address: start,
                     quantity: values.len() as u16,
@@ -198,7 +215,7 @@ impl ModbusMaster {
                 }
             }
         };
-        req.validate()?;
+        req.validate(self.transport)?;
         Ok(req)
     }
 
@@ -245,15 +262,26 @@ impl SerialApp {
         cx.notify();
     }
 
+    pub(super) fn modbus_connected(&self) -> bool {
+        match self.modbus.transport {
+            Transport::Rtu => self.conn.is_some(),
+            Transport::Tcp => self
+                .modbus
+                .tcp_conn
+                .as_ref()
+                .is_some_and(|conn| conn.connected),
+        }
+    }
+
     /// Build and write one request. Returns true when the UI should redraw.
     fn send_modbus_now(&mut self, cx: &mut Context<Self>) -> bool {
         if self.modbus.pending.is_some() {
             self.set_status("正在等待从站响应", true);
             return true;
         }
-        if self.conn.is_none() {
+        if !self.modbus_connected() {
             self.modbus.polling = false;
-            self.set_status("串口未打开", true);
+            self.set_status("Modbus 未连接", true);
             return true;
         }
         let req = match self.modbus.build_request(cx) {
@@ -264,7 +292,15 @@ impl SerialApp {
                 return true;
             }
         };
-        let adu = match req.adu() {
+        let transaction_id = match self.modbus.transport {
+            Transport::Rtu => None,
+            Transport::Tcp => {
+                let id = self.modbus.next_transaction_id;
+                self.modbus.next_transaction_id = id.wrapping_add(1);
+                Some(id)
+            }
+        };
+        let adu = match transaction_id.map_or_else(|| req.adu(), |id| req.tcp_adu(id)) {
             Ok(adu) => adu,
             Err(e) => {
                 self.modbus.polling = false;
@@ -272,15 +308,29 @@ impl SerialApp {
                 return true;
             }
         };
-        let written = self.conn.as_mut().expect("checked above").write(&adu);
+        let written = match self.modbus.transport {
+            Transport::Rtu => self
+                .conn
+                .as_mut()
+                .expect("RTU connection checked above")
+                .write(&adu),
+            Transport::Tcp => self
+                .modbus
+                .tcp_conn
+                .as_ref()
+                .expect("TCP connection checked above")
+                .send(&adu),
+        };
         if let Err(e) = written {
             self.modbus.polling = false;
             self.set_status(e.to_string(), true);
             return true;
         }
 
-        self.tx_bytes += adu.len() as u64;
-        self.push_entry(Dir::Tx, adu);
+        if transaction_id.is_none() {
+            self.tx_bytes += adu.len() as u64;
+            self.push_entry(Dir::Tx, adu);
+        }
         self.modbus.rx_buf.clear();
         let now = Instant::now();
         self.modbus.last_sent = Some(now);
@@ -292,7 +342,7 @@ impl SerialApp {
         });
         self.modbus.trim_results();
         let idx = self.modbus.results.len() - 1;
-        if req.slave == 0 {
+        if transaction_id.is_none() && req.slave == 0 {
             self.modbus.results[idx].state = ExchangeState::Ok;
             self.modbus.results[idx].text = "广播已发送（从站不应答）".into();
             self.modbus.pending = None;
@@ -300,46 +350,81 @@ impl SerialApp {
         } else {
             self.modbus.pending = Some(Pending {
                 request: req,
+                transaction_id,
                 sent_at: now,
                 exchange_idx: Some(idx),
             });
-            self.set_status("已发送，等待响应…", false);
+            self.set_status(
+                if transaction_id.is_some() {
+                    "等待 Modbus TCP 响应…"
+                } else {
+                    "已发送，等待响应…"
+                },
+                false,
+            );
         }
         self.scroll_to_end();
         true
     }
 
-    pub(super) fn handle_modbus_rx(&mut self, data: &[u8]) -> bool {
-        let Some(req) = self.modbus.pending.as_ref().map(|p| p.request.clone()) else {
+    pub(super) fn handle_modbus_rx(&mut self, data: &[u8]) {
+        let Some(pending) = &self.modbus.pending else {
             self.push_entry(Dir::Rx, data.to_vec());
-            return true;
+            return;
         };
         self.modbus.rx_buf.extend_from_slice(data);
-        match modbus::try_parse_response(&self.modbus.rx_buf, &req) {
-            modbus::Progress::NeedMore => false,
-            modbus::Progress::Ready(resp) => {
-                let raw = resp.raw.clone();
+        let progress = modbus::try_parse_response(&self.modbus.rx_buf, &pending.request);
+        let invalid_raw = match &progress {
+            Progress::NeedMore => return,
+            Progress::Ready(resp) => {
+                self.modbus.rx_buf.drain(..resp.raw.len());
+                Vec::new()
+            }
+            Progress::Exception { raw, .. } => {
                 self.modbus.rx_buf.drain(..raw.len());
-                self.push_entry(Dir::Rx, raw);
+                Vec::new()
+            }
+            Progress::Invalid(_) => std::mem::take(&mut self.modbus.rx_buf),
+        };
+        self.record_modbus_response(progress, invalid_raw);
+    }
+
+    fn handle_modbus_tcp_frame(&mut self, frame: Vec<u8>) {
+        self.rx_bytes += frame.len() as u64;
+        let progress = self.modbus.pending.as_ref().and_then(|pending| {
+            let transaction_id = pending.transaction_id?;
+            modbus::parse_tcp_response(&frame, &pending.request, transaction_id)
+        });
+        if let Some(progress) = progress {
+            match &progress {
+                Progress::Ready(_) => self.set_status("已收到 Modbus TCP 响应", false),
+                Progress::Exception { .. } => self.set_status("设备返回 Modbus 异常", true),
+                Progress::Invalid(err) => self.set_status(err.clone(), true),
+                Progress::NeedMore => {}
+            }
+            self.record_modbus_response(progress, frame);
+        } else {
+            self.push_entry(Dir::Rx, frame);
+        }
+    }
+
+    fn record_modbus_response(&mut self, progress: Progress, invalid_raw: Vec<u8>) {
+        match progress {
+            Progress::NeedMore => {}
+            Progress::Ready(resp) => {
                 let text =
                     modbus::describe_response(&resp, self.modbus.decode, self.modbus.byte_order);
+                self.push_entry(Dir::Rx, resp.raw);
                 self.finish_modbus(ExchangeState::Ok, text);
-                true
             }
-            modbus::Progress::Exception { code, raw } => {
-                self.modbus.rx_buf.drain(..raw.len());
+            Progress::Exception { code, raw } => {
                 self.push_entry(Dir::Rx, raw);
                 let text = format!("从站异常 0x{code:02X}: {}", modbus::exception_name(code));
                 self.finish_modbus(ExchangeState::Exception, text);
-                true
             }
-            modbus::Progress::Invalid(err) => {
-                let raw = std::mem::take(&mut self.modbus.rx_buf);
-                if !raw.is_empty() {
-                    self.push_entry(Dir::Rx, raw);
-                }
+            Progress::Invalid(err) => {
+                self.push_entry(Dir::Rx, invalid_raw);
                 self.finish_modbus(ExchangeState::Err, err);
-                true
             }
         }
     }
@@ -406,7 +491,7 @@ impl SerialApp {
             self.set_status("Modbus 响应超时", true);
             changed = true;
         }
-        if self.modbus.polling && self.modbus.pending.is_none() && self.conn.is_some() {
+        if self.modbus.polling && self.modbus.pending.is_none() && self.modbus_connected() {
             match self.modbus.interval(cx) {
                 Ok(interval) => {
                     if self
@@ -431,8 +516,8 @@ impl SerialApp {
         if self.modbus.polling {
             self.modbus.polling = false;
             self.set_status("轮询已停止", false);
-        } else if self.conn.is_none() {
-            self.set_status("请先打开串口", true);
+        } else if !self.modbus_connected() {
+            self.set_status("请先连接 Modbus 设备", true);
         } else if let Err(e) = self.modbus.interval(cx) {
             self.set_status(e, true);
         } else if let Err(e) = self.modbus.build_request(cx) {

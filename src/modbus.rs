@@ -1,5 +1,6 @@
-//! Modbus RTU master support: request framing, CRC-16, response parsing and
-//! register decoding. The UI lives in `app.rs`; this module is GPUI-free.
+//! Modbus RTU and TCP request framing, response parsing and register decoding.
+
+pub(crate) mod tcp;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +8,14 @@ pub const MAX_READ_COILS: u16 = 2000;
 pub const MAX_READ_REGISTERS: u16 = 125;
 pub const MAX_WRITE_COILS: usize = 1968;
 pub const MAX_WRITE_REGISTERS: usize = 123;
+
+/// Transport used by the Modbus client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Transport {
+    #[default]
+    Rtu,
+    Tcp,
+}
 
 /// Function codes supported by the request form.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,15 +110,15 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.slave > 247 {
+    pub fn validate(&self, transport: Transport) -> Result<(), String> {
+        if transport == Transport::Rtu && self.slave > 247 {
             return Err(format!("从站地址必须在 0..=247，收到 {}", self.slave));
         }
         if self.address as u32 + self.quantity.max(1) as u32 > 0x1_0000 {
             return Err("起始地址 + 数量超出 0..=65535".into());
         }
         if self.fc.is_read() {
-            if self.slave == 0 {
+            if transport == Transport::Rtu && self.slave == 0 {
                 return Err("广播地址不能用于读操作".into());
             }
             let max = if self.fc.is_coil() {
@@ -159,8 +168,8 @@ impl Request {
     }
 
     /// Build the PDU (function code + data, without slave address and CRC).
-    pub fn pdu(&self) -> Result<Vec<u8>, String> {
-        self.validate()?;
+    fn pdu(&self, transport: Transport) -> Result<Vec<u8>, String> {
+        self.validate(transport)?;
         let mut pdu = vec![self.fc.code()];
         let addr = self.address.to_be_bytes();
         match &self.data {
@@ -204,10 +213,23 @@ impl Request {
     /// Build the full RTU frame (slave + PDU + CRC).
     pub fn adu(&self) -> Result<Vec<u8>, String> {
         let mut adu = vec![self.slave];
-        adu.extend_from_slice(&self.pdu()?);
+        adu.extend_from_slice(&self.pdu(Transport::Rtu)?);
         let crc = crc16(&adu);
         adu.push(crc as u8);
         adu.push((crc >> 8) as u8);
+        Ok(adu)
+    }
+
+    /// Build the TCP frame with an MBAP header and no RTU CRC.
+    pub fn tcp_adu(&self, transaction_id: u16) -> Result<Vec<u8>, String> {
+        let pdu = self.pdu(Transport::Tcp)?;
+        let length = (1 + pdu.len()) as u16;
+        let mut adu = Vec::with_capacity(MBAP_PREFIX_LEN + usize::from(length));
+        adu.extend_from_slice(&transaction_id.to_be_bytes());
+        adu.extend_from_slice(&[0, 0]);
+        adu.extend_from_slice(&length.to_be_bytes());
+        adu.push(self.slave);
+        adu.extend_from_slice(&pdu);
         Ok(adu)
     }
 }
@@ -280,94 +302,129 @@ pub fn try_parse_response(buf: &[u8], req: &Request) -> Progress {
     if buf.len() > 300 {
         return Progress::Invalid("响应数据过长".into());
     }
+    parse_response_body(buf, req, Transport::Rtu)
+}
+
+// Bytes before the unit identifier, which the MBAP length field includes.
+const MBAP_PREFIX_LEN: usize = 6;
+
+fn tcp_frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
+    if buf.len() < MBAP_PREFIX_LEN {
+        return Ok(None);
+    }
+    let length = u16::from_be_bytes([buf[4], buf[5]]);
+    if !(2..=254).contains(&length) {
+        return Err(format!("MBAP 长度无效: {length}"));
+    }
+    Ok(Some(MBAP_PREFIX_LEN + usize::from(length)))
+}
+
+/// Parse one TCP frame, ignoring responses for other transactions.
+pub fn parse_tcp_response(frame: &[u8], req: &Request, transaction_id: u16) -> Option<Progress> {
+    match tcp_frame_len(frame) {
+        Ok(Some(len)) if len == frame.len() => {}
+        Ok(_) => return Some(Progress::Invalid("MBAP 长度与帧大小不匹配".into())),
+        Err(e) => return Some(Progress::Invalid(e)),
+    }
+    if frame[..2] != transaction_id.to_be_bytes() {
+        return None;
+    }
+    if frame[2..4] != [0, 0] {
+        return Some(Progress::Invalid("MBAP 协议标识必须为 0".into()));
+    }
+    Some(match parse_response_body(frame, req, Transport::Tcp) {
+        Progress::NeedMore => Progress::Invalid("Modbus TCP 响应数据不完整".into()),
+        result => result,
+    })
+}
+
+fn parse_response_body(adu: &[u8], req: &Request, transport: Transport) -> Progress {
+    let prefix_len = match transport {
+        Transport::Rtu => 0,
+        Transport::Tcp => MBAP_PREFIX_LEN,
+    };
+    let buf = &adu[prefix_len..];
     if buf[0] != req.slave {
         return Progress::Invalid(format!(
-            "从站地址不匹配: 期望 {}, 收到 {}",
+            "单元标识不匹配: 期望 {}, 收到 {}",
             req.slave, buf[0]
         ));
     }
-    if buf.len() < 2 {
+    let Some(&received_fc) = buf.get(1) else {
         return Progress::NeedMore;
-    }
+    };
     let expected_fc = req.fc.code();
-    let received_fc = buf[1];
-    if received_fc == expected_fc | 0x80 {
-        if buf.len() < 5 {
-            return Progress::NeedMore;
-        }
-        let frame = &buf[..5];
-        if let Err(e) = check_crc(frame) {
-            return Progress::Invalid(e);
-        }
-        return Progress::Exception {
-            code: frame[2],
-            raw: frame.to_vec(),
-        };
-    }
-    if received_fc != expected_fc {
+    let exception = received_fc == expected_fc | 0x80;
+    let body_len = if exception {
+        3
+    } else if received_fc != expected_fc {
         return Progress::Invalid(format!(
             "功能码不匹配: 期望 0x{expected_fc:02X}, 收到 0x{received_fc:02X}"
         ));
-    }
-
-    if req.fc.is_read() {
-        if buf.len() < 3 {
+    } else if req.fc.is_read() {
+        let Some(&byte_count) = buf.get(2) else {
             return Progress::NeedMore;
-        }
-        let byte_count = buf[2] as usize;
-        let expected_bytes = if req.fc.is_coil() {
-            (req.quantity as usize).div_ceil(8)
-        } else {
-            req.quantity as usize * 2
         };
-        if byte_count != expected_bytes {
+        let expected_bytes = if req.fc.is_coil() {
+            usize::from(req.quantity).div_ceil(8)
+        } else {
+            usize::from(req.quantity) * 2
+        };
+        if usize::from(byte_count) != expected_bytes {
             return Progress::Invalid(format!(
                 "字节数不匹配: 期望 {expected_bytes}, 收到 {byte_count}"
             ));
         }
-        let frame_len = 3 + byte_count + 2;
-        if buf.len() < frame_len {
-            return Progress::NeedMore;
-        }
-        let frame = &buf[..frame_len];
-        if let Err(e) = check_crc(frame) {
-            return Progress::Invalid(e);
-        }
-        let values = if req.fc.is_coil() {
-            let mut bits = Vec::with_capacity(req.quantity as usize);
-            'outer: for &byte in &frame[3..3 + byte_count] {
-                for bit in 0..8 {
-                    if bits.len() == req.quantity as usize {
-                        break 'outer;
-                    }
-                    bits.push((byte >> bit) & 1 == 1);
-                }
+        3 + expected_bytes
+    } else {
+        6
+    };
+
+    let frame = match transport {
+        Transport::Rtu => {
+            let Some(frame) = buf.get(..body_len + 2) else {
+                return Progress::NeedMore;
+            };
+            if let Err(e) = check_crc(frame) {
+                return Progress::Invalid(e);
             }
+            frame
+        }
+        Transport::Tcp => {
+            if buf.len() != body_len {
+                return Progress::Invalid("Modbus TCP 响应长度与功能码数据不匹配".into());
+            }
+            buf
+        }
+    };
+
+    let raw = &adu[..prefix_len + frame.len()];
+    if exception {
+        return Progress::Exception {
+            code: frame[2],
+            raw: raw.to_vec(),
+        };
+    }
+    if req.fc.is_read() {
+        let data = &frame[3..body_len];
+        let values = if req.fc.is_coil() {
+            let bits = (0..usize::from(req.quantity))
+                .map(|i| (data[i / 8] >> (i % 8)) & 1 == 1)
+                .collect();
             ResponseValues::Bits(bits)
         } else {
-            let mut regs = Vec::with_capacity(req.quantity as usize);
-            for i in 0..req.quantity as usize {
-                let hi = frame[3 + i * 2];
-                let lo = frame[4 + i * 2];
-                regs.push(u16::from_be_bytes([hi, lo]));
-            }
-            ResponseValues::Registers(regs)
+            let registers = data
+                .chunks_exact(2)
+                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+                .collect();
+            ResponseValues::Registers(registers)
         };
         return Progress::Ready(Response {
             values,
-            raw: frame.to_vec(),
+            raw: raw.to_vec(),
         });
     }
 
-    // Write responses echo the request's address and value/quantity.
-    let frame_len = 8;
-    if buf.len() < frame_len {
-        return Progress::NeedMore;
-    }
-    let frame = &buf[..frame_len];
-    if let Err(e) = check_crc(frame) {
-        return Progress::Invalid(e);
-    }
     let address = u16::from_be_bytes([frame[2], frame[3]]);
     if address != req.address {
         return Progress::Invalid(format!(
@@ -421,7 +478,7 @@ pub fn try_parse_response(buf: &[u8], req: &Request) -> Progress {
     };
     Progress::Ready(Response {
         values,
-        raw: frame.to_vec(),
+        raw: raw.to_vec(),
     })
 }
 
@@ -703,6 +760,59 @@ mod tests {
     }
 
     #[test]
+    fn tcp_builds_mbap_header_and_accepts_tcp_unit_ids() {
+        for unit in [0, 255] {
+            let req = read_holding(unit, 0x1234, 2);
+            assert_eq!(
+                req.tcp_adu(0xabcd).unwrap(),
+                [0xab, 0xcd, 0, 0, 0, 6, unit, 3, 0x12, 0x34, 0, 2]
+            );
+            assert!(req.adu().is_err());
+        }
+    }
+
+    #[test]
+    fn tcp_matches_transaction_and_parses_read_and_exception() {
+        let req = read_holding(255, 0, 2);
+        let frame = [0, 8, 0, 0, 0, 7, 255, 3, 4, 0, 10, 0, 11];
+        assert!(parse_tcp_response(&frame, &req, 7).is_none());
+        match parse_tcp_response(&frame, &req, 8) {
+            Some(Progress::Ready(response)) => {
+                assert_eq!(response.values, ResponseValues::Registers(vec![10, 11]));
+                assert_eq!(response.raw, frame);
+            }
+            other => panic!("expected registers for transaction 8, got {other:?}"),
+        }
+        let exception = [0, 8, 0, 0, 0, 3, 255, 0x83, 2];
+        assert!(matches!(
+            parse_tcp_response(&exception, &req, 8),
+            Some(Progress::Exception { code: 2, raw }) if raw == exception
+        ));
+    }
+
+    #[test]
+    fn tcp_checks_header_pdu_length_and_unit() {
+        let req = read_holding(1, 0, 1);
+        for frame in [
+            &[0, 8, 0, 1, 0, 5, 1, 3, 2, 0, 10][..], // Protocol ID
+            &[0, 8, 0, 0, 0, 5, 2, 3, 2, 0, 10],     // Unit ID
+            &[0, 8, 0, 0, 0, 4, 1, 3, 2, 0],         // Truncated PDU
+            &[0, 8, 0, 0, 0, 6, 1, 3, 2, 0, 10, 0],  // PDU with trailing data
+            &[0, 8, 0, 0, 0, 6, 1, 3, 2, 0, 10],     // MBAP length
+        ] {
+            assert!(
+                matches!(
+                    parse_tcp_response(frame, &req, 8),
+                    Some(Progress::Invalid(_))
+                ),
+                "unexpectedly accepted {frame:?}"
+            );
+        }
+        assert!(tcp_frame_len(&[0, 0, 0, 0, 0, 1]).is_err());
+        assert!(tcp_frame_len(&[0, 0, 0, 0, 0, 255]).is_err());
+    }
+
+    #[test]
     fn parse_register_response() {
         let req = read_holding(1, 0, 2);
         let frame = with_crc(vec![0x01, 0x03, 0x04, 0x00, 0x0a, 0x00, 0x0b]);
@@ -784,7 +894,7 @@ mod tests {
                 true, false, true, true, false, false, true, true, true, false,
             ]),
         };
-        let pdu = req.pdu().unwrap();
+        let pdu = req.pdu(Transport::Rtu).unwrap();
         assert_eq!(
             pdu,
             vec![0x0f, 0x00, 0x10, 0x00, 0x0a, 0x02, 0b11001101, 0b00000001]
@@ -822,7 +932,7 @@ mod tests {
             quantity: 2,
             data: RequestData::Registers(vec![0x000a, 0x0102]),
         };
-        let pdu = req.pdu().unwrap();
+        let pdu = req.pdu(Transport::Rtu).unwrap();
         assert_eq!(
             pdu,
             vec![0x10, 0x00, 0x10, 0x00, 0x02, 0x04, 0x00, 0x0a, 0x01, 0x02]
@@ -908,10 +1018,10 @@ mod tests {
 
     #[test]
     fn validation_bounds() {
-        assert!(read_holding(0, 0, 1).validate().is_err());
-        assert!(read_holding(1, 0, 0).validate().is_err());
-        assert!(read_holding(1, 0, 126).validate().is_err());
-        assert!(read_holding(1, 65535, 2).validate().is_err());
-        assert!(read_holding(1, 0, 1).validate().is_ok());
+        assert!(read_holding(0, 0, 1).validate(Transport::Rtu).is_err());
+        assert!(read_holding(1, 0, 0).validate(Transport::Rtu).is_err());
+        assert!(read_holding(1, 0, 126).validate(Transport::Rtu).is_err());
+        assert!(read_holding(1, 65535, 2).validate(Transport::Rtu).is_err());
+        assert!(read_holding(1, 0, 1).validate(Transport::Rtu).is_ok());
     }
 }
