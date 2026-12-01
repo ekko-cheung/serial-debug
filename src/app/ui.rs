@@ -141,6 +141,7 @@ impl SerialApp {
             .flex()
             .items_center()
             .justify_between()
+            .gap_1()
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(if open { ACCENT } else { BORDER }))
@@ -149,8 +150,8 @@ impl SerialApp {
             .when(!disabled, |d| {
                 d.cursor_pointer().hover(|s| s.bg(rgb(CTRL_HOVER)))
             })
-            .child(div().truncate().child(current))
-            .child(div().text_color(rgb(MUTED)).child("▾"))
+            .child(div().min_w_0().truncate().child(current))
+            .child(div().flex_none().text_color(rgb(MUTED)).child("▾"))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if disabled {
                     return;

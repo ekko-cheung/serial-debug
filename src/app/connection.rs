@@ -185,7 +185,7 @@ impl SerialApp {
         let port_row = div()
             .flex()
             .gap_1()
-            .child(div().flex_1().child(self.dropdown(
+            .child(div().flex_1().min_w_0().child(self.dropdown(
                 Dropdown::Port,
                 port_label,
                 self.ports.clone(),
@@ -194,6 +194,7 @@ impl SerialApp {
             )))
             .child(
                 Self::button("refresh", "刷新", false)
+                    .flex_none()
                     .when(connected, |d| d.opacity(0.5))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if this.conn.is_none() {
