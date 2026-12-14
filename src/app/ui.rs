@@ -132,8 +132,8 @@ impl SerialApp {
     ) -> Div {
         let id = which.id();
         let port_setting = which.is_port_setting();
-        let disabled = port_setting && self.conn.is_some();
-        let open = self.open_dropdown == Some(which);
+        let disabled = options.is_empty() || (port_setting && self.conn.is_some());
+        let open = !disabled && self.open_dropdown == Some(which);
         let trigger = div()
             .id(id)
             .h(px(30.))

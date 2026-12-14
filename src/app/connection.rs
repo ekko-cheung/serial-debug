@@ -1,4 +1,4 @@
-use gpui::{ClickEvent, Context, Div, div, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, CursorStyle, Div, div, prelude::*, px, rgb};
 
 use crate::model::Dir;
 use crate::serial::config::{BAUD_RATES, FlowOpt, ParityOpt};
@@ -21,6 +21,9 @@ impl SerialApp {
             )
         });
         self.ports = ports;
+        if self.open_dropdown == Some(Dropdown::Port) {
+            self.open_dropdown = None;
+        }
     }
 
     pub(super) fn drain(&mut self, cx: &mut Context<Self>) {
@@ -48,6 +51,7 @@ impl SerialApp {
                 RxMsg::Data(d) => self.terminal.feed(&d),
                 RxMsg::Error(e) => {
                     self.conn = None;
+                    self.refresh_ports();
                     if !using_tcp {
                         changed = true;
                         self.set_status(format!("{e}, 串口已关闭"), true);
@@ -71,6 +75,8 @@ impl SerialApp {
         if self.conn.take().is_some() {
             self.stop_modbus("串口已关闭");
             self.set_status("串口已关闭", false);
+        } else if !self.ports.contains(&self.settings.port_name) {
+            return;
         } else if self.tabs.upgrade().is_some_and(|tabs| {
             tabs.read(cx)
                 .port_in_use(&self.settings.port_name, cx.entity_id(), cx)
@@ -178,10 +184,13 @@ impl SerialApp {
         let connected = self.conn.is_some();
         let s = &self.settings;
 
-        let port_label = match (s.port_name.as_str(), self.ports.is_empty()) {
-            ("", true) => "无可用串口",
-            ("", false) => "请选择串口",
-            (name, _) => name,
+        let port_available = self.ports.contains(&s.port_name);
+        let port_label = if self.ports.is_empty() {
+            "无可用串口"
+        } else if port_available {
+            &s.port_name
+        } else {
+            "请选择串口"
         };
         let port_row = div()
             .flex()
@@ -256,6 +265,9 @@ impl SerialApp {
         .h(px(34.))
         .bg(rgb(if connected { RED } else { ACCENT }))
         .border_color(rgb(if connected { RED } else { ACCENT }))
+        .when(!connected && !port_available, |d| {
+            d.opacity(0.5).cursor(CursorStyle::Arrow)
+        })
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_conn(cx)));
 
         div()
