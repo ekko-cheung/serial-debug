@@ -199,6 +199,8 @@ impl SerialApp {
         div()
             .relative()
             .w_full()
+            .flex()
+            .flex_col()
             .child(trigger)
             .when(open, |d| d.child(deferred(menu).with_priority(2)))
     }
