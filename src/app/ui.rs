@@ -9,11 +9,11 @@ use super::terminal::EOL_LABELS;
 use super::{Mode, SerialApp};
 
 // Palette
-const BG: u32 = 0x131519;
+pub(super) const BG: u32 = 0x131519;
 pub(super) const PANEL: u32 = 0x1a1c21;
 const CARD: u32 = 0x1f2228;
 pub(super) const CTRL: u32 = 0x282b33;
-const CTRL_HOVER: u32 = 0x323641;
+pub(super) const CTRL_HOVER: u32 = 0x323641;
 pub(super) const BORDER: u32 = 0x30343c;
 pub(super) const TEXT: u32 = 0xe8eaed;
 pub(super) const MUTED: u32 = 0x8b929c;
@@ -192,6 +192,9 @@ impl SerialApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         pick(this, i, cx);
                         this.open_dropdown = None;
+                        if port_setting {
+                            this.save(cx);
+                        }
                         cx.notify();
                     }))
             }));

@@ -100,19 +100,47 @@ impl Default for AppConfig {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct TabsConfig {
+    pub tabs: Vec<AppConfig>,
+    #[serde(default)]
+    pub active_tab: usize,
+}
+
+impl TabsConfig {
+    fn from_json(json: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(json).or_else(|_| {
+            let config = serde_json::from_str(json)?;
+            Ok(Self {
+                tabs: vec![config],
+                active_tab: 0,
+            })
+        })
+    }
+}
+
+impl Default for TabsConfig {
+    fn default() -> Self {
+        Self {
+            tabs: vec![AppConfig::default()],
+            active_tab: 0,
+        }
+    }
+}
+
 fn path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(base).join("serial-debug").join("config.json"))
 }
 
-pub fn load() -> AppConfig {
+pub fn load() -> TabsConfig {
     path()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| TabsConfig::from_json(&s).ok())
         .unwrap_or_default()
 }
 
-pub fn save(cfg: &AppConfig) {
+pub fn save(cfg: &TabsConfig) {
     let Some(p) = path() else { return };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -144,10 +172,40 @@ mod tests {
             "show_ts": true,
             "auto_scroll": true
         }"#;
-        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        let workspace = TabsConfig::from_json(json).unwrap();
+        assert_eq!(workspace.active_tab, 0);
+        let [cfg] = workspace.tabs.as_slice() else {
+            panic!("legacy settings should become one tab");
+        };
+        assert_eq!(cfg.settings.port_name, "COM2");
+        assert_eq!(cfg.settings.baud_rate, 115200);
         assert_eq!(cfg.modbus, ModbusConfig::default());
         assert!(!cfg.settings.dtr_on_open);
         assert!(cfg.saved_commands.is_empty());
+    }
+
+    #[test]
+    fn tabs_restore_their_own_settings_and_active_tab() {
+        let mut first = AppConfig::default();
+        first.settings.port_name = "COM2".into();
+        first.settings.baud_rate = 9600;
+        let mut second = AppConfig::default();
+        second.settings.port_name = "COM5".into();
+        second.settings.baud_rate = 115200;
+        let cfg = TabsConfig {
+            tabs: vec![first, second],
+            active_tab: 1,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let restored = TabsConfig::from_json(&json).unwrap();
+
+        assert_eq!(restored.active_tab, 1);
+        let ports: Vec<_> = restored
+            .tabs
+            .iter()
+            .map(|tab| (tab.settings.port_name.as_str(), tab.settings.baud_rate))
+            .collect();
+        assert_eq!(ports, [("COM2", 9600), ("COM5", 115200)]);
     }
 
     #[test]

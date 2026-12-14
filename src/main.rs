@@ -40,7 +40,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(app::SerialApp::new),
+            |_, cx| cx.new(app::SerialTabs::new),
         )
         .unwrap();
         cx.on_window_closed(|cx| {

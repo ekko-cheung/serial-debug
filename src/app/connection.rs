@@ -5,7 +5,7 @@ use crate::serial::config::{BAUD_RATES, FlowOpt, ParityOpt};
 use crate::serial::worker::{RxMsg, SerialConn};
 
 use super::ui::{ACCENT, BORDER, CTRL, Dropdown, GREEN, GREEN_BG, MUTED, ORANGE, PANEL, RED, TEXT};
-use super::{Mode, SerialApp};
+use super::{Mode, SerialApp, SessionEvent};
 
 impl SerialApp {
     pub(super) fn refresh_ports(&mut self) {
@@ -20,13 +20,11 @@ impl SerialApp {
                 p.clone(),
             )
         });
-        if !ports.contains(&self.settings.port_name) {
-            self.settings.port_name = ports.first().cloned().unwrap_or_default();
-        }
         self.ports = ports;
     }
 
     pub(super) fn drain(&mut self, cx: &mut Context<Self>) {
+        let was_connected = self.connected();
         let using_tcp = self.using_modbus_tcp();
         let mut changed = self.drain_modbus_tcp();
         let mut msgs = vec![];
@@ -64,12 +62,20 @@ impl SerialApp {
         if changed {
             cx.notify();
         }
+        if was_connected != self.connected() {
+            cx.emit(SessionEvent::ConnectionChanged);
+        }
     }
 
     fn toggle_conn(&mut self, cx: &mut Context<Self>) {
         if self.conn.take().is_some() {
             self.stop_modbus("串口已关闭");
             self.set_status("串口已关闭", false);
+        } else if self.tabs.upgrade().is_some_and(|tabs| {
+            tabs.read(cx)
+                .port_in_use(&self.settings.port_name, cx.entity_id(), cx)
+        }) {
+            self.set_status("该串口已在其他标签页打开", true);
         } else {
             match SerialConn::open(&self.settings) {
                 Ok(c) => {
@@ -103,11 +109,6 @@ impl SerialApp {
 
     pub(super) fn config_panel(&self, cx: &Context<Self>) -> Div {
         let using_tcp = self.using_modbus_tcp();
-        let connected = if using_tcp {
-            self.modbus_connected()
-        } else {
-            self.conn.is_some()
-        };
         div()
             .w(px(260.))
             .flex_none()
@@ -118,7 +119,7 @@ impl SerialApp {
             .bg(rgb(PANEL))
             .border_r_1()
             .border_color(rgb(BORDER))
-            .child(self.connection_header(connected, self.modbus_tcp_connecting()))
+            .child(self.connection_header(self.connected(), self.modbus_tcp_connecting()))
             .when(self.mode == Mode::Modbus, |d| {
                 d.child(self.modbus_transport_buttons(cx))
             })
@@ -177,17 +178,17 @@ impl SerialApp {
         let connected = self.conn.is_some();
         let s = &self.settings;
 
-        let port_label = if s.port_name.is_empty() {
-            "无可用串口".to_string()
-        } else {
-            s.port_name.clone()
+        let port_label = match (s.port_name.as_str(), self.ports.is_empty()) {
+            ("", true) => "无可用串口",
+            ("", false) => "请选择串口",
+            (name, _) => name,
         };
         let port_row = div()
             .flex()
             .gap_1()
             .child(div().flex_1().min_w_0().child(self.dropdown(
                 Dropdown::Port,
-                port_label,
+                port_label.to_owned(),
                 self.ports.clone(),
                 |this, i, _| this.settings.port_name = this.ports[i].clone(),
                 cx,

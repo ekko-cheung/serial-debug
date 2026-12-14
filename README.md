@@ -10,6 +10,7 @@
 
 ## Features
 
+- **Multiple serial sessions** — open a tab for each port and switch between independent logs, terminals, and settings while the other ports stay connected.
 - **Full port configuration** — port, baud rate (presets or any custom value), data bits (5–8), stop bits (1/2), parity (none/odd/even) and flow control (none/software/hardware).
 - **ASCII and HEX, both ways** — send and receive in either format, switchable at any time. The log keeps the raw bytes, so switching the display mode re-renders the whole history.
 - **Timestamps** — every sent and received message is shown with an `HH:MM:SS.mmm` timestamp (can be toggled).
@@ -33,6 +34,8 @@ Prebuilt binaries for Windows, Linux and macOS (Intel and Apple silicon) are bui
 4. Use the **Receive display** switch above the log to view incoming data as ASCII or HEX.
 
 To add a custom suffix, click **Add suffix**, enter a name and its content in escape syntax, and confirm.
+
+Use **+ 新建标签页** to add another session, then select and open a different serial port in that tab. Closing a tab with **×** disconnects its session.
 
 ### Modbus
 
